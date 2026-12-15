@@ -141,6 +141,53 @@ func TestRun(t *testing.T) {
 			t.Fatal("expected error for invalid ADF, got nil")
 		}
 	})
+
+	t.Run("TestRunMermaid", func(t *testing.T) {
+		mermaidInput := []byte("# Diagram\n\n```mermaid\ngraph LR\n  A[Start] --> B[End]\n```\n")
+
+		var out bytes.Buffer
+		if err := run(mermaidInput, &out); err != nil {
+			t.Fatalf("run returned error: %v", err)
+		}
+
+		got := out.String()
+		if !strings.Contains(got, "Start") || !strings.Contains(got, "End") {
+			t.Errorf("run output %q missing diagram node labels", got)
+		}
+		if !strings.Contains(got, "┌") || !strings.Contains(got, "►") {
+			t.Errorf("run output %q does not contain rendered box-drawing diagram", got)
+		}
+		if strings.Contains(got, "MDMERMAIDBLOCK") {
+			t.Errorf("run output %q leaked mermaid placeholder", got)
+		}
+	})
+
+	t.Run("TestRunMermaidRaw", func(t *testing.T) {
+		t.Setenv("MD_RAW", "true")
+		mermaidInput := []byte("```mermaid\ngraph LR\n  A --> B\n```\n")
+
+		var out bytes.Buffer
+		if err := run(mermaidInput, &out); err != nil {
+			t.Fatalf("run returned error: %v", err)
+		}
+
+		if out.String() != string(mermaidInput) {
+			t.Errorf("run = %q, want %q", out.String(), string(mermaidInput))
+		}
+	})
+
+	t.Run("TestRunMermaidUnsupportedFallback", func(t *testing.T) {
+		pieInput := []byte("```mermaid\npie title Pets\n  \"Dogs\" : 386\n```\n")
+
+		var out bytes.Buffer
+		if err := run(pieInput, &out); err != nil {
+			t.Fatalf("run returned error: %v", err)
+		}
+
+		if !strings.Contains(out.String(), "pie title Pets") {
+			t.Errorf("run output %q did not fall back to original mermaid code block", out.String())
+		}
+	})
 }
 
 func TestStripFrontMatter(t *testing.T) {
@@ -296,4 +343,91 @@ func TestAdfToMarkdown(t *testing.T) {
 			t.Fatal("expected error for invalid ADF, got nil")
 		}
 	})
+}
+
+func TestReplaceMermaidBlocks(t *testing.T) {
+	t.Run("renders flowchart, sequence, and ER diagrams", func(t *testing.T) {
+		in := strings.Join([]string{
+			"```mermaid",
+			"graph LR",
+			"  A --> B",
+			"```",
+			"",
+			"~~~mermaid",
+			"sequenceDiagram",
+			"  Alice->>Bob: Hi",
+			"~~~",
+			"",
+			"```mermaid",
+			"erDiagram",
+			"  CUSTOMER ||--o{ ORDER : places",
+			"```",
+			"",
+		}, "\n")
+
+		out, blocks := replaceMermaidBlocks([]byte(in), 80)
+		if len(blocks) != 3 {
+			t.Fatalf("got %d mermaid blocks, want 3", len(blocks))
+		}
+		for _, b := range blocks {
+			if !strings.Contains(string(out), b.placeholder) {
+				t.Errorf("output missing placeholder %q", b.placeholder)
+			}
+			if !strings.Contains(b.rendered, "┌") {
+				t.Errorf("rendered diagram %q missing box-drawing characters", b.rendered)
+			}
+		}
+	})
+
+	t.Run("leaves nested mermaid block inside outer fence untouched", func(t *testing.T) {
+		in := "````markdown\n```mermaid\ngraph LR\n  A --> B\n```\n````\n"
+
+		out, blocks := replaceMermaidBlocks([]byte(in), 80)
+		if len(blocks) != 0 {
+			t.Fatalf("got %d mermaid blocks, want 0", len(blocks))
+		}
+		if string(out) != in {
+			t.Errorf("output = %q, want %q", string(out), in)
+		}
+	})
+
+	t.Run("leaves unclosed mermaid fence untouched", func(t *testing.T) {
+		in := "```mermaid\ngraph LR\n  A --> B\n"
+
+		out, blocks := replaceMermaidBlocks([]byte(in), 80)
+		if len(blocks) != 0 {
+			t.Fatalf("got %d mermaid blocks, want 0", len(blocks))
+		}
+		if string(out) != in {
+			t.Errorf("output = %q, want %q", string(out), in)
+		}
+	})
+
+	t.Run("falls back to original code block for unsupported diagram", func(t *testing.T) {
+		in := "```mermaid\npie title Pets\n  \"Dogs\" : 386\n```\n"
+
+		out, blocks := replaceMermaidBlocks([]byte(in), 80)
+		if len(blocks) != 0 {
+			t.Fatalf("got %d mermaid blocks, want 0", len(blocks))
+		}
+		if string(out) != in {
+			t.Errorf("output = %q, want %q", string(out), in)
+		}
+	})
+}
+
+func TestRestoreMermaidBlocks(t *testing.T) {
+	rendered := "\n  \x1b[38;5;252mMDMERMAIDBLOCK0END\x1b[0m\n"
+	blocks := []mermaidBlock{
+		{
+			placeholder: "MDMERMAIDBLOCK0END",
+			rendered:    "┌───┐\n│ A │\n└───┘",
+		},
+	}
+
+	got := restoreMermaidBlocks(rendered, blocks)
+	want := "\n  ┌───┐\n  │ A │\n  └───┘\n"
+	if got != want {
+		t.Errorf("restoreMermaidBlocks = %q, want %q", got, want)
+	}
 }
